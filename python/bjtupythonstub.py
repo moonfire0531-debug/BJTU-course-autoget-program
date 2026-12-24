@@ -1,78 +1,32 @@
-# coding=utf-8
+"""运行安装目录中的选课脚本，并将本次监听的端口告知 Electron。"""
 
 import asyncio
-import base64
 import importlib.util
-import io
-import json
 import os
-import re
-import runpy
-import signal
 import sys
-import time
-import warnings
-from dataclasses import dataclass
-from typing import Any, Dict, Generator, List, Union
-from urllib import parse
 
-import onnxruntime
-import requests
+import truststore
 import websockets
-from bs4 import BeautifulSoup
-from numpy import array, expand_dims, float32
-from PIL import Image
 
 
-class GracefulExit(SystemExit):
-    code = 0
+async def serve(script_path):
+    # 学校站点的证书链由 Windows 系统证书库校验。
+    truststore.inject_into_ssl()
+    sys.path.insert(0, os.path.dirname(script_path))
+    spec = importlib.util.spec_from_file_location("login", script_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
 
-
-loop = asyncio.get_event_loop()
-
-
-def raise_graceful_exit(*args):
-    loop.stop()
-    print("Gracefully shutdown")
-    raise GracefulExit()
-
-
-def main():
-    signal.signal(signal.SIGINT, raise_graceful_exit)
-    signal.signal(signal.SIGTERM, raise_graceful_exit)
-
-    if len(sys.argv) != 2:
-        print("Usage: stub.exe <python script>")
-        sys.exit(1)
-
-    script_path = sys.argv[1]
-
-    try:
-        abs_path = os.path.abspath(script_path)
-
-        spec = importlib.util.spec_from_file_location("dynamic_module", abs_path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-
-        WebSocketServer = getattr(module, "WebSocketServer")
-    except Exception as e:
-        print(f"加载脚本失败: {str(e)}")
-        sys.exit(1)
-
-    server = WebSocketServer()
-    start_server = websockets.serve(server.handle_connection, server.host, server.port)
-    print("WebSocket Starting...")
-    print(f"Current PID: {os.getpid()}")
-
-    try:
-        loop.run_until_complete(start_server)
-        loop.run_forever()
-    except GracefulExit:
-        pass
-    finally:
-        loop.close()
-    print("WebSocket Closed")
+    server = module.WebSocketServer()
+    async with websockets.serve(
+        server.handle_connection, "127.0.0.1", 0, origins=[None]
+    ) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        print(f"WS_PORT={port}", flush=True)
+        await listener.wait_closed()
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        sys.exit("Usage: bjtupythonstub.exe <python script>")
+    asyncio.run(serve(os.path.abspath(sys.argv[1])))

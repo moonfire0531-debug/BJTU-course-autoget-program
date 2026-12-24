@@ -6,7 +6,8 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[],
-    hiddenimports=[],
+    # login.py 和 bjtu_sso.py 由启动器在运行时加载。
+    hiddenimports=['requests', 'bs4', 'gmalg'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -1,253 +1,174 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron");
+const { spawn } = require("child_process");
 const fs = require("fs");
 const path = require("path");
+const readline = require("readline");
+const { promisify } = require("util");
+const storage = require("electron-json-storage");
+const kill = require("tree-kill");
 const WebSocket = require("ws");
-const spawn = require("child_process").spawn;
-const exec = require("child_process").exec;
-const storage = require('electron-json-storage');
-var kill = require('tree-kill');
 
-let mainWindow;
-let exePath = path.join(__dirname, "./src/bjtupythonstub.exe"); // 使用 path.join 构建正确的路径
-let pythonPath = path.join(__dirname, "./src/login.py"); // 使用 path.join 构建正确的路径
-let modelPath = path.join(__dirname, "./src/omis.onnx");
+const srcDir = app.isPackaged
+  ? path.join(process.resourcesPath, "app.asar.unpacked", "src")
+  : path.join(__dirname, "src");
+const exePath = path.join(srcDir, "bjtupythonstub.exe");
+const pythonPath = path.join(srcDir, "login.py");
+const readStorage = promisify(storage.get);
+const writeStorage = promisify(storage.set);
 
-let ws = null; // 全局 WebSocket 对象
-let pythonProcess = null; // 全局 Python 进程对象
-let wsStatus = false; // WebSocket 状态
-let messageHandler = null;
+let mainWindow = null;
+let backend = null;
 
 function createWindow() {
+  for (const file of [exePath, pythonPath, path.join(srcDir, "bjtu_sso.py")]) {
+    if (!fs.existsSync(file)) {
+      dialog.showErrorBox("启动失败", `缺少文件：${file}`);
+      app.quit();
+      return;
+    }
+  }
+
   mainWindow = new BrowserWindow({
     width: 1680,
     height: 1080,
-    icon: path.join(__dirname, "src/icon.ico"), // 设置图标的路径
+    icon: path.join(__dirname, "src/icon.ico"),
     webPreferences: {
-      contextIsolation: true, // 启用上下文隔离
-      nodeIntegration: false, // 禁用直接访问 Node.js API
+      contextIsolation: true,
+      nodeIntegration: false,
       preload: path.join(__dirname, "preload.js"),
     },
   });
-
-  // mainWindow.webContents.openDevTools();
-  console.log('exePath:', exePath);
-
-  exePath = exePath.replace('app.asar', 'app.asar.unpacked');
-  pythonPath = pythonPath.replace('app.asar', 'app.asar.unpacked');
-  modelPath = modelPath.replace('app.asar', 'app.asar.unpacked');
-
-  if (fs.existsSync(exePath) && fs.existsSync(modelPath) && fs.existsSync(pythonPath)) {
-    console.log('login.exe 文件存在');
-  } else {
-    dialog.showErrorBox('错误', `${exePath}, login.exe 文件不存在`);
-    app.quit();
-  }
-
   mainWindow.loadFile("index.html");
-
-  mainWindow.on("closed", async function () {
-    if (ws) {
-      ws.close();
-    }
-    if (pythonProcess) {
-      kill(pythonProcess.pid, 'SIGTERM', function (err) {
-        if (err) {
-          console.log('kill error:', err);
-        }
-      });
-      await checkAndKillPort();
-    }
+  mainWindow.on("closed", () => {
     mainWindow = null;
+    backend?.stop();
   });
 }
 
 app.on("ready", createWindow);
-
-app.on("window-all-closed", function () {
+app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
-
-app.on("activate", function () {
+app.on("activate", () => {
   if (mainWindow === null) createWindow();
 });
 
-function waitForServerReady(onReady, onRetry) {
-  return new Promise((resolve, reject) => {
-    let retries = 0;
-    const maxRetries = 5;
-    const interval = setInterval(() => {
-      retries++;
-      if (retries >= maxRetries) {
-        clearInterval(interval);
-        reject(new Error("WebSocket 服务启动超时"));
-      }
-      const tempWs = new WebSocket("ws://localhost:8765");
-      tempWs.on("open", function () {
-        ws = tempWs;
-        wsStatus = true;
-        onReady();
-        clearInterval(interval);
-        resolve();
-      })
-      tempWs.on("error", function () {
-        wsStatus = false;
-        onRetry();
-      });
-    }, 1000);
-  });
+function serverMessage(data) {
+  mainWindow?.webContents.send("server-response", { command: "初始化", ...data });
 }
 
-ipcMain.handle("get-ws-status", () => { return wsStatus; })
-function checkAndKillPort() {
-  return new Promise((resolve, reject) => {
-    exec('netstat -ano | findstr :8765', async (error, stdout) => {
-      if (stdout) {
-        // 解析输出行
-        const connections = stdout.split('\n')
-          .filter(Boolean)
-          .map(line => {
-            const parts = line.trim().split(/\s+/);
-            return {
-              protocol: parts[0],
-              local: parts[1],
-              remote: parts[2],
-              state: parts[3],
-              pid: parts[4]
-            };
-          });
-
-        // 按PID分组
-        const pidGroups = connections.reduce((acc, conn) => {
-          if (!acc[conn.pid]) {
-            acc[conn.pid] = [];
-          }
-          acc[conn.pid].push(conn);
-          return acc;
-        }, {});
-
-        // 关闭匹配的进程
-        for (const [pid, conns] of Object.entries(pidGroups)) {
-          if (conns.length >= 2 &&
-            conns.some(c => c.local.includes('127.0.0.1:8765')) &&
-            conns.some(c => c.local.includes('[::1]:8765'))) {
-            try {
-              await new Promise((res) => {
-                kill(pid, 'SIGKILL', (err) => {
-                  if (err) console.log(`结束进程 ${pid} 失败:`, err);
-                  else console.log(`已结束进程组 ${pid}`);
-                  res();
-                });
-              });
-            } catch (err) {
-              console.error(`清理进程 ${pid} 出错:`, err);
-            }
-          }
-        }
-      }
-      resolve();
-    });
-  });
+function isReady() {
+  return backend?.socket?.readyState === WebSocket.OPEN;
 }
 
-ipcMain.handle("start-server", async (event) => {
-  if (pythonProcess == null) {
-    await checkAndKillPort();
-    pythonProcess = spawn(exePath, [pythonPath]);
+function startServer() {
+  if (backend) return backend.ready;
 
-    console.log(pythonProcess.pid)
-    pythonProcess.stdout.on("data", (data) => {
-      console.log(`Python stdout: ${data}`);
-    });
-    pythonProcess.stderr.on("data", (data) => {
-      console.error(`Python stderr: ${data}`);
-    });
-    pythonProcess.on('exit', (code) => {
-      console.log(`Python进程退出，退出码: ${code}`);
-      pythonProcess = null;
-    });
-    pythonProcess.on("error", (err) => {
-      console.error("Failed to start Python process:", err);
-      pythonProcess = null;
-      event.sender.send("server-response", { command: "初始化", error: `无法启动 Python 脚本: ${err.message}` });
-      return false;
-    });
-  }
-  console.log("脚本服务已就绪");
-  event.sender.send("server-response", { command: "初始化", std: "脚本服务已就绪" });
-
+  let child;
   try {
-    await waitForServerReady(
-      () => {
-        event.sender.send("server-response", {
-          command: "初始化",
-          std: "WebSocket 服务已就绪",
-        });
-      },
-      () => {
-        console.log("WebSocket 服务未就绪，1秒后重试...");
-      }
-    );
-    return true;
-  } catch (err) {
-    event.sender.send("server-response", {
-      command: "初始化",
-      error: ("等待 WebSocket 服务启动时发生错误:" + err),
+    child = spawn(exePath, [pythonPath], {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "ignore"],
     });
+  } catch {
+    serverMessage({ error: "无法启动脚本服务", disconnected: true });
     return false;
   }
-});
-
-ipcMain.handle("stop-server", () => {
-  if (ws) {
-    ws.close();
-  }
-  if (pythonProcess) {
-    kill(pythonProcess.pid, 'SIGTERM', function (err) {
-      if (err) {
-        console.log('kill error:', err);
+  const server = {};
+  backend = server;
+  server.ready = new Promise((resolve) => {
+    const timer = setTimeout(() => server.stop("脚本服务启动超时"), 30000);
+    server.stop = (error) => {
+      // 旧进程的退出事件可能晚于下一次启动。
+      if (backend !== server) return;
+      backend = null;
+      clearTimeout(timer);
+      server.socket?.terminate();
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        kill(child.pid, "SIGTERM", (err) => {
+          if (err) console.error("停止脚本服务失败", err);
+        });
       }
+      if (error) serverMessage({ error, disconnected: true });
+      resolve(false);
+    };
+
+    child.once("error", () => server.stop("无法启动脚本服务"));
+    child.once("exit", () => server.stop("脚本服务已退出"));
+    if (!child.stdout) return server.stop("无法读取脚本服务端口");
+    const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on("error", () => server.stop("无法读取脚本服务端口"));
+    lines.on("line", (line) => {
+      if (backend !== server || server.socket) return;
+      const match = /^WS_PORT=(\d{1,5})$/.exec(line);
+      if (!match) return;
+      const port = Number(match[1]);
+      if (!port || port > 65535) return server.stop("脚本服务端口无效");
+
+      const socket = new WebSocket(`ws://127.0.0.1:${port}`);
+      server.socket = socket;
+      socket.once("open", () => {
+        if (backend !== server) return;
+        clearTimeout(timer);
+        serverMessage({ std: "WebSocket 服务已就绪" });
+        resolve(true);
+      });
+      socket.on("error", () => server.stop("脚本服务连接失败"));
+      socket.once("close", () => server.stop("脚本服务连接已断开"));
+      socket.on("message", (data) => {
+        if (backend !== server) return;
+        try {
+          mainWindow?.webContents.send("login-response", JSON.parse(data.toString()));
+        } catch {
+          server.stop("脚本服务返回了无效消息");
+        }
+      });
     });
-    pythonProcess = null;
-  }
+  });
+  return server.ready;
+}
+
+ipcMain.handle("get-ws-status", isReady);
+ipcMain.handle("start-server", startServer);
+ipcMain.handle("stop-server", () => {
+  backend?.stop();
   return false;
 });
 
-ipcMain.on('open-link-externally', (event, url) => {
-  console.log('open-link-externally', url);
-  shell.openExternal(url);
-});
-
-ipcMain.handle('readConfig', () => {
-  return new Promise((resolve, reject) => {
-    storage.get('UserInfo', (error, data) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve(data);
-      }
-    });
+function sendCommand(data) {
+  if (!isReady()) {
+    serverMessage({ error: "请重新启动脚本服务", disconnected: true });
+    return;
+  }
+  const server = backend;
+  server.socket.send(JSON.stringify(data), (err) => {
+    if (err) server.stop("无法向脚本服务发送消息");
   });
-});
-ipcMain.handle('saveConfig', (event, data) => {
-  storage.set('UserInfo', data);
-});
+}
 
 ipcMain.on("login-request", (event, data) => {
-  data.command = "login1";
-  data.modelPath = modelPath;
-  if (messageHandler) {
-    ws.removeListener('message', messageHandler);
-  }
+  sendCommand({ ...data, command: "login1" });
+});
+ipcMain.handle("stop-request", () => sendCommand({ command: "stop" }));
 
-  messageHandler = (data) => {
-    // console.log(`Python response: ${data}`);
-    event.sender.send('login-response', JSON.parse(data.toString().trim()));
+ipcMain.on("open-link-externally", (event, url) => {
+  if (url === "https://www.ttshitu.com/") shell.openExternal(url);
+});
+
+function courseConfig(data) {
+  return {
+    courseList: typeof data?.courseList === "string" ? data.courseList : "",
+    courseType: ["required", "elective"].includes(data?.courseType) ? data.courseType : "",
+    seniorCheck: data?.seniorCheck === true,
   };
+}
 
-  ws.send(JSON.stringify(data));
-  ws.on('message', messageHandler);
+ipcMain.handle("readConfig", async () => {
+  try {
+    return courseConfig(await readStorage("UserInfo"));
+  } catch {
+    // 存储库的解析异常可能含有旧配置中的明文密码。
+    throw new Error("无法读取本地课程配置");
+  }
 });
-
-ipcMain.handle("stop-request", (event) => {
-  ws.send(JSON.stringify({ command: "stop" }));
-});
+ipcMain.handle("saveConfig", (event, data) => writeStorage("UserInfo", courseConfig(data)));

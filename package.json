@@ -20,6 +20,16 @@
   },
   "build": {
     "productName": "北京交通大学自动选课软件",
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "static/**",
+      "src/icon.ico",
+      "src/bjtupythonstub.exe",
+      "src/bjtu_sso.py",
+      "src/login.py"
+    ],
     "directories": {
       "output": "dist"
     },
@@ -28,7 +38,7 @@
     },
     "asarUnpack": [
       "src/bjtupythonstub.exe",
-      "src/omis.onnx",
+      "src/bjtu_sso.py",
       "src/login.py"
     ]
   }

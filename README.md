@@ -1,52 +1,43 @@
-# 北京交通大学自动抢课工具
+# 北京交通大学自动选课工具
 
-一个基于 Electron 的北京交通大学自动抢课工具,支持验证码自动识别。
+Windows 桌面客户端，使用 Electron、Vue 和 Python。登录流程参考 BJTUselfService 的 `MisSsoLogin.java` 和 `MisDataManager.aaLogin()`，支持新版统一身份认证、MIS 和本科教务系统。
 
-## 功能特点
+## 使用方法
 
-- 🚀 自动登录教务系统
-- 🔄 自动刷新课程信息
-- 🎯 支持多课程同时抢课
-- 🔍 智能识别验证码
-- 🔒 本地保存配置信息
-- 📊 实时显示抢课状态
+1. 启动程序，等待“WebSocket 服务已就绪”。如服务未启动，可点击“启动服务”。
+2. 填写学校统一身份认证账号和密码，点击 **仅验证登录**。看到“教务系统登录成功”表示程序已进入教务首页。这一步不需要图鉴账号，不读取课程列表，也不提交选课。任务结束后会关闭本次会话。
+3. 需要选课时，选择必修课或任选课，填写图鉴账号、密码和课程列表。多个课程关键词用英文逗号分隔，例如 `网球07, C102009B`。程序按表格中的课程名称做包含匹配，请核对关键词。
+4. 点击 **开始** 会重新登录，并在匹配的课程有余量时尝试提交。点击 **停止** 可停止后续请求，已经发出的提交无法撤回。请以学校教务系统显示的结果为准。
 
-## 使用说明
+图鉴用于原有的选课验证码识别。提交选课时，程序会将选课验证码图片及图鉴凭据发送给图鉴。余额查询仅在点击“获取余额”后进行。请勿把学校账号和密码填入图鉴栏。
 
-1. 下载并安装程序
-2. 启动程序后输入以下信息:
-   - 学号
-   - 密码
-   - 图鉴账号 (用于验证码识别)
-   - 图鉴密码
-   - 待选课程名称 (多个课程用英文逗号分隔)
-3. 点击"开始抢课"按钮即可开始自动抢课
+## 登录问题
 
-## 注意事项
+- 学校要求额外验证时，程序会停止。请在[学校官方入口](https://mis.bjtu.edu.cn/auth/nsso/?next=/home/)检查账号并完成验证后再试。客户端不会共享浏览器的登录状态，无法直接处理需要在同一会话完成的二次验证。
+- 若能进入 MIS 但无法进入教务系统，请在学校门户检查本科教务系统的访问权限。若没有找到选课表格，请核对选课开放时间和课程类型。
+- 如果 HTTPS 证书校验失败，请检查系统时间、网络环境和 Windows 证书库。
+- 新版只保存选课偏好。旧版的 `UserInfo.json` 可能含有明文凭据。新版不会回填这些凭据，下次点击“开始”并成功保存偏好后会覆盖旧配置。
 
-- 请确保输入的课程名称准确
-- 建议使用稳定的网络连接
-- 请勿频繁开关程序
-- 使用过程中如遇问题,可点击"停止抢课"
+## Windows 源码运行
 
-## 免责声明
+使用 Python 3.12、uv、Node.js 和 Yarn 1。在仓库根目录执行以下 PowerShell 命令。
 
-本工具仅供学习交流使用,请勿用于其他用途。使用本工具造成的任何问题由使用者自行承担。
+```powershell
+uv venv --python 3.12 .venv
+uv pip install -r python/requirements.txt
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 
-## 技术栈
+Push-Location python
+..\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean bjtupythonstub.spec
+Copy-Item -LiteralPath dist\bjtupythonstub.exe -Destination ..\src\bjtupythonstub.exe
+Pop-Location
 
-- Electron
-- Vue.js 
-- Python
-- WebSocket
-- ddddocr
-
-## 自定义修改
-
-如果需要适配最新版本的教务系统,可以修改以下文件:
-
-```
-%appdata%/../Programs/web-get-course/resources/app.asar.unpacked/src/login.py
+yarn install --frozen-lockfile
+yarn start
 ```
 
-该文件包含了登录相关的核心逻辑,可以根据教务系统的更新进行相应调整。
+执行 `yarn dist --publish never` 生成 Windows x64 安装包，输出目录为 `dist`。
+
+`src/bjtu_sso.py` 负责 SSO 表单、SM2 密码加密和教务系统跳转。`src/login.py` 负责选课和本地 WebSocket 消息。两个脚本都随安装包解包到 `resources/app.asar.unpacked/src`。本次更新引入了新的 Python 依赖及服务启动方式，升级旧版时请使用完整安装包或重新构建整个项目。
+
+请遵守学校的选课规定，仅使用本人有权访问的账号。
