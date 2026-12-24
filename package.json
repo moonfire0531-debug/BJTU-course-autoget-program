@@ -1,7 +1,7 @@
 {
   "name": "web-get-course",
   "author": "hyskr",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -35,6 +35,9 @@
     },
     "win": {
       "icon": "src/icon.ico"
+    },
+    "nsis": {
+      "artifactName": "${name}-setup-${version}.${ext}"
     },
     "asarUnpack": [
       "src/bjtupythonstub.exe",
