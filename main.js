@@ -151,9 +151,8 @@ ipcMain.on("login-request", (event, data) => {
 });
 ipcMain.handle("stop-request", () => sendCommand({ command: "stop" }));
 
-ipcMain.on("open-link-externally", (event, url) => {
-  if (url === "https://www.ttshitu.com/") shell.openExternal(url);
-});
+// 本地页面上的裸域名不能直接交给系统打开。仅打开固定首页，由浏览器处理重定向。
+ipcMain.handle("open-tujian-website", () => shell.openExternal("http://www.ttshitu.com/"));
 
 function courseConfig(data) {
   return {

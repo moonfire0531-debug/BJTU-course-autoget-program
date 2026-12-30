@@ -420,9 +420,9 @@
                                 </td>
                                 <td rowspan="2">
                                     <p>提交选课时使用图鉴识别选课验证码。<br>
-                                        <a href="#" @click.prevent="openInBrowser('https://www.ttshitu.com/')"
+                                        <a href="#" @click.prevent="openTujianWebsite"
                                             style="color: blue; text-decoration: underline;">
-                                            https://www.ttshitu.com/
+                                            www.ttshitu.com
                                         </a>
                                     </p>
                                 </td>
@@ -649,8 +649,12 @@
                         this.isRunning = false;
                     });
                 },
-                openInBrowser(url) {
-                    send('open-link-externally', url);
+                async openTujianWebsite() {
+                    try {
+                        await invoke('open-tujian-website');
+                    } catch {
+                        this.messages.push({ command: '图鉴', error: '无法打开默认浏览器，请手动访问 www.ttshitu.com。' });
+                    }
                 },
             },
             created() {
@@ -671,6 +675,11 @@
                     }
                     if (data.command === 'finished' || data.command === 'Python error') {
                         this.isRunning = false;
+                    }
+                    // 提前启动时原位更新等待时间，避免长时间等待产生大量重复日志。
+                    if (data.command === '等待选课' && this.messages.at(-1)?.command === data.command) {
+                        this.messages.splice(-1, 1, data);
+                        return;
                     }
                     this.messages.push(data);
                 });

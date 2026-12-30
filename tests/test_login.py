@@ -7,7 +7,7 @@ import threading
 import unittest
 from http.client import HTTPMessage
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, call, patch
 from urllib.parse import parse_qs
 
 import requests
@@ -70,6 +70,22 @@ def mis_home():
 def aa_module():
     return reply('<form action="/other"></form>'
                  '<form action="https://aa.bjtu.edu.cn/entry/?id=a&amp;next=b" id="redirect"></form>')
+
+
+def logged_in():
+    return (reply(location=HOME), mis_home(), aa_module(),
+            reply(location=AA_HOME, cookie="aa=logged-in"), reply())
+
+
+def course_page(kind, *, selected=False, remaining=0):
+    prefix = "<table></table>" if kind == "required" else ""
+    cell = "已选" if selected else '<input value="demo-id">'
+    if kind == "required":
+        columns = [cell, "示例课", remaining, "", "", "", "老师"]
+    else:
+        columns = [cell, "课程编号", "示例课", remaining, "", "", "老师"]
+    row = "".join(f"<td>{value}</td>" for value in columns)
+    return reply(f"{prefix}<table><tr>{row}</tr></table>")
 
 
 class LoginTests(unittest.IsolatedAsyncioTestCase):
@@ -137,17 +153,73 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
     async def test_existing_session_reaches_courses_with_aa_cookie(self):
         for kind in ("required", "elective"):
             with self.subTest(kind=kind):
-                prefix = "<table></table>" if kind == "required" else ""
-                extra = "<td>课程编号</td>" if kind == "elective" else ""
-                table = (f"{prefix}<table><tr><td>已选</td>{extra}<td>示例课</td>"
-                         "<td>0</td><td></td><td></td><td></td><td>老师</td></tr></table>")
                 events = await self.run_flow(
-                    {**SELECT, "courseType": kind}, reply(location=HOME), mis_home(), aa_module(),
-                    reply(location=AA_HOME, cookie="aa=logged-in"), reply(), reply(table),
+                    {**SELECT, "courseType": kind}, *logged_in(), course_page(kind, selected=True),
                 )
                 self.assertEqual(self.sent[-1].headers["Cookie"], "aa=logged-in")
                 self.assertIn("/course_selection/", self.sent[-1].url)
                 self.assertEqual(events[-2]["command"], "success")
+
+    async def test_wait_for_table_then_process_first_result_and_poll_full_course(self):
+        for kind in ("required", "elective"):
+            with self.subTest(kind=kind), patch("src.login.asyncio.sleep") as sleep:
+                # 必修课页面可能先显示其他表格，第二个表格才是课程列表。
+                waiting = "<table></table>" if kind == "required" else "<p>尚未开放</p>"
+                events = await self.run_flow(
+                    {**SELECT, "courseType": kind}, *logged_in(), reply(waiting), reply(waiting),
+                    course_page(kind), course_page(kind, selected=True),
+                )
+                polls = self.sent[-4:]
+                self.assertTrue(all(req.method == "GET" and req.url == polls[0].url
+                                    and req.headers.get("Cookie") == "aa=logged-in" for req in polls))
+                self.assertEqual(sleep.await_args_list, [call(2)] * 3)
+                self.assertTrue(any("表格" in event.get("std", "") for event in events))
+                self.assertTrue(any("demo-id" in event.get("std", "") for event in events))
+                self.assertEqual(events[-2]["command"], "success")
+
+    async def test_first_open_table_with_space_is_used_immediately(self):
+        order = []
+
+        async def submit(course_id):
+            order.append(course_id)
+            yield {"command": "抢课", "std": "模拟提交"}
+
+        with (
+            patch("src.login.asyncio.sleep", side_effect=order.append),
+            patch("src.login.CourseGrabber.submit_course", side_effect=submit),
+        ):
+            events = await self.run_flow(
+                SELECT, *logged_in(), reply(), course_page("required", remaining=1),
+                course_page("required", selected=True),
+            )
+        self.assertEqual(order, [2, "demo-id", 2])
+        self.assertEqual(events[-2]["command"], "success")
+
+    async def test_stop_while_waiting_for_table(self):
+        sleeping = asyncio.Event()
+
+        async def wait_for_retry(delay):
+            sleeping.set()
+            await asyncio.Future()
+
+        async def messages():
+            yield json.dumps(SELECT)
+            await sleeping.wait()
+            yield '{"command":"stop"}'
+
+        socket = AsyncMock()
+        socket.__aiter__.side_effect = messages
+        with (
+            patch.object(sso, "login_mis", return_value="小明"),
+            patch.object(sso, "login_aa"),
+            patch.object(requests.adapters.HTTPAdapter, "send", return_value=reply()) as send,
+            patch("src.login.asyncio.sleep", side_effect=wait_for_retry),
+        ):
+            await asyncio.wait_for(WebSocketServer().handle_connection(socket), timeout=3)
+        send.assert_called_once()
+        events = [json.loads(c.args[0]) for c in socket.send.call_args_list]
+        self.assertEqual(events[-1], {"command": "finished", "std": "任务已停止"})
+        self.assertFalse(any("error" in event for event in events))
 
     async def test_rejected_login_stops_before_selection(self):
         events = await self.run_flow(
@@ -197,13 +269,14 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any("success" in event for event in events))
         self.assertIn("error", events[-2])
 
-    async def test_expired_aa_session_stops_polling(self):
-        for response in (reply(location=AUTHORIZE), reply(status=403), reply(form({}))):
-            events = await self.run_flow(
-                SELECT, reply(location=HOME), mis_home(), aa_module(), reply(location=AA_HOME),
-                reply(), response,
-            )
-            self.assertIn("登录", events[-2]["error"])
+    async def test_errors_during_table_wait_stop_polling(self):
+        for response in (reply(location=AUTHORIZE), reply(status=401), reply(status=403),
+                         reply(form({})), reply(status=503)):
+            with self.subTest(status=response.status_code), patch("src.login.asyncio.sleep") as sleep:
+                events = await self.run_flow(SELECT, *logged_in(), reply(), response)
+                sleep.assert_awaited_once_with(2)
+                expected = "网络" if response.status_code == 503 else "登录"
+                self.assertIn(expected, events[-2]["error"])
 
     async def test_network_failure_does_not_expose_callback(self):
         with patch.object(sso, "login_mis", side_effect=requests.Timeout("code=secret")):

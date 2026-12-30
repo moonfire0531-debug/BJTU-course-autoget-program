@@ -18,6 +18,9 @@ else:
     import bjtu_sso
 
 
+POLL_INTERVAL_SECONDS = 2
+
+
 class CourseError(Exception):
     """可以直接显示的选课错误。"""
 
@@ -170,8 +173,14 @@ class CourseGrabber:
     async def fetch_and_handle_data(self) -> AsyncIterator[Dict[str, Any]]:
         """获取并处理课程数据"""
         courses = await asyncio.to_thread(self.get_available_courses)
+        if courses is None:
+            yield {
+                "command": "等待选课",
+                "std": f"{time.strftime('%H:%M:%S')} 暂未找到选课表格，{POLL_INTERVAL_SECONDS} 秒后重试。",
+            }
+            return
         if not courses:
-            yield {"command": "选课", "std": "未找到匹配的课程，稍后刷新。"}
+            yield {"command": "选课", "std": "已找到选课表格，暂无匹配的课程，稍后刷新。"}
             return
 
         # 生成状态信息
@@ -227,8 +236,8 @@ class CourseGrabber:
                 async for result in self.submit_course(course["id"]):
                     yield result
 
-    def get_available_courses(self) -> List[Dict[str, str]]:
-        """获取可选课程列表"""
+    def get_available_courses(self) -> List[Dict[str, str]] | None:
+        """表格尚未出现时返回 None，表格中没有匹配课程时返回空列表。"""
         if self.config.course_type == "required":
             url = self.SELECT_URL
             table_id = 1
@@ -247,8 +256,8 @@ class CourseGrabber:
         soup = BeautifulSoup(response.text, "html.parser")
 
         tables = soup.find_all("table")
-        if not tables or len(tables) < table_id + 1:
-            raise CourseError("没有找到选课表格，请确认选课时间和访问权限。")
+        if len(tables) <= table_id:
+            return None
         courses = []
 
         for row in tables[table_id].find_all("tr"):
@@ -345,4 +354,4 @@ class WebSocketServer:
                 await websocket.send(json.dumps(result))
                 if result["command"] == "success":
                     return
-            await asyncio.sleep(2)
+            await asyncio.sleep(POLL_INTERVAL_SECONDS)
