@@ -5,7 +5,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Dict, List
+from typing import Any, AsyncIterator, Dict, TypedDict
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -19,10 +19,86 @@ else:
 
 
 POLL_INTERVAL_SECONDS = 2
+COURSE_CODE = re.compile(r"[A-Za-z]+[0-9][A-Za-z0-9]*")
+SECTION = re.compile(r"[0-9]{2}")
 
 
 class CourseError(Exception):
     """可以直接显示的选课错误。"""
+
+
+@dataclass(frozen=True)
+class CourseTarget:
+    """一个选课目标。指定班号时，班号不能脱离课程独立匹配。"""
+
+    key: str
+    section: str = ""
+
+    def __str__(self):
+        return f"{self.key} [{self.section}]" if self.section else self.key
+
+    def matches(self, code: str, title: str, section: str) -> bool:
+        if self.section and self.section != section:
+            return False
+        if COURSE_CODE.fullmatch(self.key):
+            return self.key == code
+        return self.key == title
+
+
+def parse_course_list(text: str) -> list[CourseTarget]:
+    targets = []
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        parts = [" ".join(part.split()) for part in re.split("[,，]", line)]
+        if len(parts) == 2 and SECTION.fullmatch(parts[0]) and COURSE_CODE.fullmatch(parts[1]):
+            targets.append(CourseTarget(parts[1].upper(), parts[0]))
+            continue
+        for part in parts:
+            if not part or not re.search(r"[A-Za-z\u4e00-\u9fff]", part):
+                raise CourseError(
+                    f"选课列表第 {line_no} 行格式错误。班号须与课程号写在同一行，例如 01,A124026B。"
+                )
+            if COURSE_CODE.fullmatch(part):
+                targets.append(CourseTarget(part.upper()))
+                continue
+            # 兼容原先的“网球07”写法，仍要求完整课名和班号同时匹配。
+            match = re.fullmatch(r"(.*\D)([0-9]{2})", part)
+            if match:
+                targets.append(CourseTarget(match[1].strip(), match[2]))
+            else:
+                targets.append(CourseTarget(part))
+    if not targets:
+        raise CourseError("请填写选课列表。")
+    unrestricted = {t.key for t in targets if not t.section}
+    for target in targets:
+        if target.section and target.key in unrestricted:
+            raise CourseError(f"“{target.key}”同时填写了指定班和不限班，请只保留一种。")
+    return list(dict.fromkeys(targets))
+
+
+def parse_course_label(label: str) -> tuple[str, str, str]:
+    """从教务表格中的“课程号:课程名 01”提取独立字段。"""
+    title = " ".join(label.split())
+    code = section = ""
+    parts = re.split(r"\s*[:：]\s*", title, maxsplit=1)
+    if len(parts) == 2 and COURSE_CODE.fullmatch(parts[0]):
+        code, title = parts[0].upper(), parts[1]
+    suffix = re.search(r"(?:\s+([0-9]{2})|\s*\[\s*([0-9]{2})\s*\])$", title)
+    if suffix:
+        section = suffix[1] or suffix[2]
+        title = title[:suffix.start()].strip()
+    if not code and COURSE_CODE.fullmatch(title):
+        code, title = title.upper(), ""
+    return code, title, section
+
+
+class CourseRow(TypedDict):
+    id: str
+    name: str
+    number: str
+    teacher: str
+    targets: set[CourseTarget]
 
 
 def base64_api(img, typeid, tujian_uname, tujian_pwd):
@@ -48,8 +124,9 @@ class CourseConfig:
     api_username: str
     api_password: str
     senior_check: bool
-    course_list: List[str]
+    course_list: list[CourseTarget]
     course_type: str
+    preview_only: bool = False
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CourseConfig":
@@ -58,18 +135,21 @@ class CourseConfig:
         if not username or not password:
             raise CourseError("请输入统一身份认证账号和密码。")
         login_only = data.get("loginOnly", False)
-        if not isinstance(login_only, bool):
-            raise CourseError("登录模式无效。")
-        courses = [item.strip() for item in data.get("courseList", "").split(",")]
+        preview_only = data.get("previewOnly", False)
+        if not isinstance(login_only, bool) or not isinstance(preview_only, bool) or (login_only and preview_only):
+            raise CourseError("任务模式无效。")
+        courses = []
         if not login_only:
-            if not all(courses) or data.get("courseType") not in ("required", "elective"):
+            courses = parse_course_list(data.get("courseList", ""))
+            if data.get("courseType") not in ("required", "elective"):
                 raise CourseError("请选择课程类型并填写有效的选课列表。")
-            if not data.get("apiUsername", "").strip() or not data.get("apiPassword"):
+            if not preview_only and (not data.get("apiUsername", "").strip() or not data.get("apiPassword")):
                 raise CourseError("请填写图鉴账号和密码。")
         return cls(
             username=username,
             password=password,
             login_only=login_only,
+            preview_only=preview_only,
             api_username=data.get("apiUsername", ""),
             api_password=data.get("apiPassword", ""),
             senior_check=data.get("seniorCheck", False),
@@ -122,6 +202,8 @@ class CourseGrabber:
 
     async def submit_course(self, course_id: str):
         """提交选课请求"""
+        if self.config.login_only or self.config.preview_only:
+            raise CourseError("当前模式禁止提交选课。")
         headers = {
             "accept": "*/*",
             "origin": "https://aa.bjtu.edu.cn",
@@ -170,6 +252,23 @@ class CourseGrabber:
         if messages:
             yield {"command": "抢课", "std": messages[0]}
 
+    def preview_matches(self) -> str:
+        """只查询一次，使用与正式选课相同的过滤条件。"""
+        courses = self.get_available_courses()
+        if courses is None:
+            return "暂未找到选课表格，请在选课开放后重新预览。"
+        lines = ["本次只预览，不会提交选课。"]
+        for target in self.config.course_list:
+            matches = [c for c in courses if target in c["targets"]]
+            if not matches:
+                lines.append(f"{target}　未匹配")
+            for course in matches:
+                status = f"余量 {course['number']}" if course["id"] else "不可选"
+                if course["id"] == "已选":
+                    status = "已选"
+                lines.append(f"{target} → {course['name']}　{course['teacher']}　{status}")
+        return "\n".join(lines)
+
     async def fetch_and_handle_data(self) -> AsyncIterator[Dict[str, Any]]:
         """获取并处理课程数据"""
         courses = await asyncio.to_thread(self.get_available_courses)
@@ -187,20 +286,15 @@ class CourseGrabber:
         yield {
             "command": "选课",
             "std": f"{self.username}, {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-            f"待选课程：{', '.join(self.config.course_list)}",
+            f"待选课程：{'、'.join(map(str, self.config.course_list))}",
         }
 
-        # 处理已选课程
-        finished_courses = []
-        available_courses = []
-
-        for course in courses:
-            if course["id"] == "已选":
-                finished_courses.append(re.sub(r"\s+", " ", course["name"].strip()))
-            else:
-                available_courses.append(course)
-
-        if len(available_courses) == 0:
+        # 先核对整页的已选班次。未出现在本页的目标仍需等待。
+        pending = set(self.config.course_list)
+        finished_courses = [course for course in courses if course["id"] == "已选"]
+        for course in finished_courses:
+            pending.difference_update(course["targets"])
+        if not pending:
             yield {"command": "success", "std": "抢课完成"}
             return
 
@@ -208,35 +302,36 @@ class CourseGrabber:
         if finished_courses:
             yield {
                 "command": "选课",
-                "std": f"已选课程：{', '.join(finished_courses)}",
+                "std": f"已选课程：{', '.join(c['name'] for c in finished_courses)}",
             }
 
-        # 输出可选课程信息
-        course_info = ""
+        available_courses = [c for c in courses if c["targets"] & pending]
+        if not available_courses:
+            yield {"command": "选课", "std": "尚未找到其余目标课程，稍后刷新。"}
+            return
+        yield {
+            "command": "选课",
+            "std": "\n".join(
+                f"{c['id'] or '不可选'}, {c['name']}, {c['teacher']}, {c['number']}"
+                for c in available_courses
+            ),
+        }
+
+        # 同一个目标匹配多个班时，每轮只尝试一个有余量的班。
         for course in available_courses:
-            course_name = re.sub(r"\s+", " ", course["name"].strip())
-            course_info += (
-                f"{course['id']}, {course_name}, "
-                f"{course['teacher']}, {course['number']}\n"
-            )
-        if course_info:
-            yield {"command": "选课", "std": course_info}
+            matched = course["targets"] & pending
+            if not matched or not course["id"] or int(course["number"]) <= 0:
+                continue
+            pending.difference_update(matched)
+            yield {
+                "command": "抢课",
+                "std": f"正在抢课，{course['name']}, "
+                f"{course['teacher']}, {course['number']}",
+            }
+            async for result in self.submit_course(course["id"]):
+                yield result
 
-        # 尝试选课
-        for course in available_courses:
-            if int(course["number"]) > 0:
-                course_name = re.sub(r"\s+", " ", course["name"].strip())
-                yield {
-                    "command": "抢课",
-                    "std": f"正在抢课，{course_name}, "
-                    f"{course['teacher']}, {course['number']}",
-                }
-
-                # 提交选课
-                async for result in self.submit_course(course["id"]):
-                    yield result
-
-    def get_available_courses(self) -> List[Dict[str, str]] | None:
+    def get_available_courses(self) -> list[CourseRow] | None:
         """表格尚未出现时返回 None，表格中没有匹配课程时返回空列表。"""
         if self.config.course_type == "required":
             url = self.SELECT_URL
@@ -258,50 +353,44 @@ class CourseGrabber:
         tables = soup.find_all("table")
         if len(tables) <= table_id:
             return None
-        courses = []
+        courses: list[CourseRow] = []
+        name_codes = {}
 
         for row in tables[table_id].find_all("tr"):
-            cols = row.find_all("td")
+            cols = row.find_all("td", recursive=False)
             if len(cols) <= teacher_column:
                 continue
 
-            checkbox = cols[0].find("input")
-            if not checkbox:
-                checkbox = cols[0].text.strip()
-            else:
-                checkbox = checkbox["value"]
+            name = " ".join(cols[name_column].get_text(" ", strip=True).split())
+            code, title, section = parse_course_label(name)
+            targets = {
+                target for target in self.config.course_list
+                if target.matches(code, title, section)
+                and (self.config.senior_check or "高级" not in title or "高级" in target.key)
+            }
+            if not targets:
+                continue
+            for target in targets:
+                if target.key == title and name_codes.setdefault(target, code) != code:
+                    raise CourseError(f"“{target}”对应多个课程号，请改用课程号指定。")
 
-            course = {
-                "id": checkbox,
-                "name": cols[name_column].text.strip().replace("\n", " "),
+            # 只有本行的有效选项值可以提交，绝不把“无余量”等状态文字当作 ID。
+            options = [
+                item for item in cols[0].select("input[value]:not([disabled])")
+                if item.get("type", "checkbox").lower() == "checkbox"
+            ]
+            course_id = options[0]["value"].strip() if len(options) == 1 else ""
+            if cols[0].get_text(strip=True) == "已选":
+                course_id = "已选"
+            courses.append({
+                "id": course_id,
+                "name": name,
                 "number": cols[number_column].text.strip(),
                 "teacher": cols[teacher_column].text.strip(),
-            }
-
-            # 检查是否符合选课条件
-            if self._check_course_valid(course):
-                courses.append(course)
+                "targets": targets,
+            })
 
         return courses
-
-    def _check_course_valid(self, course: Dict[str, str]) -> bool:
-        """检查课程是否符合选课条件"""
-        flag = False
-        for key in self.config.course_list:
-            if key in course["name"]:
-                flag = True
-
-            if (
-                (not self.config.senior_check)
-                and ("高级" in course["name"])
-                and ("高级" not in key)
-            ):
-                return False
-
-        if not flag:
-            return False
-
-        return True
 
 
 class WebSocketServer:
@@ -333,7 +422,10 @@ class WebSocketServer:
             with grabber.session:
                 async for message in grabber.login():
                     await websocket.send(json.dumps(message))
-                if not config.login_only:
+                if config.preview_only:
+                    preview = await asyncio.to_thread(grabber.preview_matches)
+                    await websocket.send(json.dumps({"command": "预览匹配", "std": preview}))
+                elif not config.login_only:
                     await self.select_courses(websocket, grabber)
         except (bjtu_sso.LoginError, CourseError) as exc:
             await websocket.send(json.dumps({"command": "error", "error": str(exc)}))

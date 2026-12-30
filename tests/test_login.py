@@ -24,7 +24,7 @@ AA_ENTRY = "https://aa.bjtu.edu.cn/entry/?id=a&next=b"
 AA_HOME = "https://aa.bjtu.edu.cn/notice/item/"
 LOGIN = {"username": "student", "password": "演示密码+&", "loginOnly": True}
 SELECT = {
-    **LOGIN, "loginOnly": False, "apiUsername": "demo", "apiPassword": "test",
+    **LOGIN, "loginOnly": False, "apiUsername": "demo", "apiPassword": "图鉴演示密码",
     "courseType": "required", "courseList": "示例课",
 }
 
@@ -78,14 +78,21 @@ def logged_in():
 
 
 def course_page(kind, *, selected=False, remaining=0):
+    return course_table(kind, (None if selected else "demo-id", "示例课", remaining))
+
+
+def course_table(kind, *courses):
     prefix = "<table></table>" if kind == "required" else ""
-    cell = "已选" if selected else '<input value="demo-id">'
-    if kind == "required":
-        columns = [cell, "示例课", remaining, "", "", "", "老师"]
-    else:
-        columns = [cell, "课程编号", "示例课", remaining, "", "", "老师"]
-    row = "".join(f"<td>{value}</td>" for value in columns)
-    return reply(f"{prefix}<table><tr>{row}</tr></table>")
+    rows = []
+    for course_id, name, remaining in courses:
+        cell = "已选" if course_id is None else f'<input type="checkbox" value="{course_id}">'
+        if kind == "required":
+            columns = [cell, name, remaining, "", "", "", "老师"]
+        else:
+            columns = [cell, "课程编号", name, remaining, "", "", "老师"]
+        cells = "".join(f"<td>{value}</td>" for value in columns)
+        rows.append(f"<tr>{cells}</tr>")
+    return reply(f"{prefix}<table>{''.join(rows)}</table>")
 
 
 class LoginTests(unittest.IsolatedAsyncioTestCase):
@@ -95,7 +102,9 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
         def send(request, **kwargs):
             self.sent.append(request)
-            response = next(responses)
+            response = next(responses, None)
+            if response is None:
+                raise AssertionError("请求次数超出离线测试预期")
             response.request = request
             response.url = request.url
             return response
@@ -109,7 +118,156 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["command"], "finished")
         self.assertEqual(sum(m["command"] == "finished" for m in events), 1)
         self.assertNotIn(LOGIN["password"], str(events))
+        self.assertNotIn(SELECT["apiPassword"], str(events))
         return events
+
+    async def run_selection(self, targets, kind, *pages):
+        submitted = []
+
+        async def submit(course_id):
+            submitted.append(course_id)
+            yield {"command": "抢课", "std": "模拟提交"}
+
+        with (
+            patch("src.login.asyncio.sleep"),
+            patch("src.login.CourseGrabber.submit_course", side_effect=submit),
+        ):
+            events = await self.run_flow(
+                {**SELECT, "courseList": targets, "courseType": kind}, *logged_in(), *pages,
+            )
+        self.assertEqual(events[-2]["command"], "success")
+        self.assertTrue(all(request.method == "GET" for request in self.sent))
+        return submitted, events
+
+    async def test_course_codes_are_bound_to_their_own_sections(self):
+        targets = "01,A124026B\n01,A124011B\n03,A124009B\n02,A124008B\n01,A124007B"
+        wanted = [
+            ("101", "A124026B:走进音乐剧 01", 1),
+            ("102", "A124011B:示例甲 01", 1),
+            ("103", "A124009B:示例乙 03", 1),
+            ("104", "A124008B:示例丙 02", 1),
+            ("105", "A124007B:示例丁 01", 1),
+        ]
+        other = [
+            ("201", "A101029B:智慧高铁 01", 6),
+            ("202", "A118006B:电磁空间安全 01", 25),
+            ("203", "A126001B:科技文献检索 02", 37),
+            ("204", "A124009B:示例乙 01", 3),
+            ("205", "A124026B:走进音乐剧 03", 2),
+            ("206", "A124007B:示例丁", 1),
+            ("207", "A124026B1:另一门课 01", 2),
+        ]
+        selected = [(None, name, 0) for _, name, _ in wanted]
+        for kind in ("required", "elective"):
+            with self.subTest(kind=kind):
+                submitted, events = await self.run_selection(
+                    targets, kind, course_table(kind, *other, *wanted), course_table(kind, *selected),
+                )
+                self.assertCountEqual(submitted, [course_id for course_id, _, _ in wanted])
+                for _, name, _ in other:
+                    self.assertNotIn(f"{name},", str(events))
+
+    async def test_blank_lines_and_full_width_comma_keep_section_binding(self):
+        submitted, _ = await self.run_selection(
+            "\r\n 01 ， A124026B \r\n\r\n", "elective",
+            course_table("elective", ("301", "A124026B:走进音乐剧 02", 1),
+                         ("302", "A124026B:走进音乐剧 01", 1)),
+            course_table("elective", (None, "A124026B:走进音乐剧 01", 0)),
+        )
+        self.assertEqual(submitted, ["302"])
+
+    async def test_full_code_and_title_choose_one_section_and_wait_for_missing_target(self):
+        chosen = (None, "A124026B:走进音乐剧 01", 0)
+        other_section = ("401", "A124026B:走进音乐剧 02", 1)
+        submitted, _ = await self.run_selection(
+            "A124026B, 科技文献检索", "required",
+            course_table("required", chosen),
+            course_table("required", other_section, chosen,
+                         ("402", "A126002B:科技文献检索与写作 01", 1),
+                         ("403", "A126001B:科技文献检索 01", 1),
+                         ("404", "A126001B:科技文献检索 02", 1)),
+            course_table("required", chosen, (None, "A126001B:科技文献检索 01", 0)),
+        )
+        self.assertEqual(submitted, ["403"])
+
+    async def test_unbound_or_ambiguous_section_rejected_before_login(self):
+        for targets in ("01", "01\nA124026B", "01,A124026B,A124009B", "01,,A124026B",
+                        "01,A124026B,03,A124009B", "01,\nA124026B", "A124026B\n01,A124026B"):
+            with self.subTest(targets=targets), patch.object(sso, "login_mis") as login:
+                events = await self.run_flow({**SELECT, "courseList": targets})
+                login.assert_not_awaited()
+                self.assertIn("error", events[-2])
+
+    async def test_preview_filters_same_as_selection_without_captcha_or_submit(self):
+        data = {
+            **LOGIN, "loginOnly": False, "previewOnly": True, "courseType": "elective",
+            "courseList": "01,A124026B\n03,A124009B",
+        }
+        page = course_table(
+            "elective", ("a", "A101029B:智慧高铁 01", 6),
+            ("b", "A124026B:走进音乐剧 02", 10),
+            ("c", "A124026B：<a>走进音乐剧</a><br>01", 3),
+            ("d", "A124009B:另一个班 01", 5),
+        )
+        with patch.object(WebSocketServer, "select_courses") as select:
+            events = await self.run_flow(data, *logged_in(), page)
+        select.assert_not_awaited()
+        self.assertEqual(events[-2]["command"], "预览匹配")
+        result = events[-2]["std"]
+        self.assertIn("走进音乐剧 01", result)
+        self.assertIn("余量 3", result)
+        self.assertIn("A124009B [03]　未匹配", result)
+        self.assertNotIn("智慧高铁", result)
+        self.assertNotIn("走进音乐剧 02", result)
+        self.assertNotIn("另一个班", result)
+        self.assertTrue(all(req.method == "GET" for req in self.sent))
+
+    async def test_preview_without_table_does_not_poll(self):
+        with patch("src.login.asyncio.sleep") as sleep:
+            events = await self.run_flow({**SELECT, "previewOnly": True}, *logged_in(), reply())
+        sleep.assert_not_awaited()
+        self.assertIn("暂未找到选课表格", events[-2]["std"])
+
+    async def test_name_with_section_requires_exact_title_and_section(self):
+        submitted, _ = await self.run_selection(
+            "网球07, C102009B", "required",
+            course_table("required", ("1", "A123456B:网球 01", 1),
+                         ("2", "A123457B:乒乓网球 07", 1),
+                         ("3", "A123456B:网球 [07]", 1),
+                         ("4", "C102009B:示例课程 05", 1)),
+            course_table("required", (None, "A123456B:网球 [07]", 0),
+                         (None, "C102009B:示例课程 05", 0)),
+        )
+        self.assertEqual(submitted, ["3", "4"])
+
+    async def test_same_title_with_different_codes_stops_before_submission(self):
+        with patch("src.login.CourseGrabber.submit_course") as submit:
+            events = await self.run_flow(
+                {**SELECT, "courseList": "示例课"}, *logged_in(),
+                course_table("required", ("501", "A124026B:示例课 01", 1),
+                             ("502", "A126001B:示例课 02", 1)),
+            )
+        submit.assert_not_called()
+        self.assertIn("课程号", events[-2]["error"])
+
+    async def test_skip_status_hidden_or_disabled_options_even_with_positive_seats(self):
+        # 余量与控件状态可能不一致，只允许提交可选行自己的复选框值。
+        rows = [
+            "不可选",
+            '<input type="hidden" value="601">',
+            '<input type="checkbox" disabled value="602">',
+            '<input type="hidden" value="603"><input type="checkbox" value="604">',
+        ]
+        table = "".join(
+            f"<tr><td>{cell}</td><td>A124026B:走进音乐剧 {i:02}</td><td>1</td>"
+            "<td></td><td></td><td></td><td>老师</td></tr>"
+            for i, cell in enumerate(rows, 1)
+        )
+        submitted, _ = await self.run_selection(
+            "A124026B", "required", reply(f"<table></table><table>{table}</table>"),
+            course_table("required", (None, "A124026B:走进音乐剧 04", 0)),
+        )
+        self.assertEqual(submitted, ["604"])
 
     async def test_encrypted_login_to_aa_only(self):
         private_key, public_key = SM2().generate_keypair()

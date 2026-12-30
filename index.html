@@ -387,16 +387,16 @@
         <div class="traceback" style="display: grid; grid-template-columns: 3fr 1fr; gap: 20px;">
             <div class="traceback" id="traceback-l">
                 <div id="form-container">
-                    <form id="login-form" autocomplete="off" @submit.prevent="login()">
+                    <form id="login-form" autocomplete="off" @submit.prevent>
                         <table>
                             <tr>
                                 <td>课程类型：</td>
                                 <td>
                                     <input type="radio" id="required" name="courseType" value="required"
-                                        v-model="courseType" required>
+                                        v-model="courseType" :disabled="isRunning" required>
                                     <label for="required">必修课</label>
                                     <input type="radio" id="elective" name="courseType" value="elective"
-                                        v-model="courseType" required>
+                                        v-model="courseType" :disabled="isRunning" required>
                                     <label for="elective">任选课</label>
                                 </td>
                             </tr>
@@ -435,30 +435,36 @@
                                 <td><label for="course-list">选课列表</label></td>
                                 <td>
                                     <div class="input-container">
-                                        <textarea id="course-list" name="course-list" v-model="courseList" rows="2"
-                                            cols="17"></textarea>
+                                        <textarea id="course-list" name="course-list" v-model="courseList" rows="5"
+                                            cols="22" :disabled="isRunning" placeholder="01,A124026B&#10;03,A124009B"></textarea>
                                     </div>
-                                    <span class="error-message" v-if="courseList && !isValidCourseList">选课列表格式错误</span>
+                                    <span class="error-message" v-if="courseListError">{{ courseListError }}</span>
                                 </td>
                                 <td>
-                                    <p>可使用课程名或课程号，多个课程用英文逗号分隔。<br>例如网球07, C102009B</p>
+                                    <p>指定班次请每行填写「两位班号,课程号」。<br>
+                                        例如 <code>01,A124026B</code> 只匹配这门课的 01 班。<br>
+                                        单独填写完整课程号或完整课名表示不限班次。<br>
+                                        可先点击「预览匹配」核对，不会提交选课。</p>
                                 </td>
                             </tr>
                             <tr>
                                 <td><label for="senior-check">是否抢高级课</label></td>
-                                <td><input type="checkbox" id="senior-check" name="senior-check" v-model="seniorCheck">
+                                <td><input type="checkbox" id="senior-check" name="senior-check" v-model="seniorCheck" :disabled="isRunning">
                                 </td>
                                 <td>
                                 </td>
                             </tr>
                             <tr>
                                 <td colspan="3">
-                                    <button type="button" @click="login(true)"
+                                    <button type="button" @click="login('login')"
                                         :disabled="isRunning || !serverReady || serverOnload">
                                         仅验证登录
                                     </button>
-                                    <button type="button" @click="isRunning ? stopProcess() : login()"
-                                        :disabled="!isRunning && (!serverReady || serverOnload || !isValidCourseList || !courseType)">
+                                    <button type="button" @click="login('preview')" :disabled="isRunning || !canSelect">
+                                        预览匹配
+                                    </button>
+                                    <button type="button" @click="isRunning ? stopProcess() : login('select')"
+                                        :disabled="!isRunning && !canSelect">
                                         {{ isRunning ? '停止' : '开始' }}
                                     </button>
                                     <button type="button" @click="serverReady ? stopServer() : startServer()"
@@ -567,12 +573,28 @@
                 isRunning: false,
             },
             computed: {
+                courseListError() {
+                    const lines = this.courseList.split(/\r\n?|\n/);
+                    for (const [index, line] of lines.entries()) {
+                        if (!line.trim()) continue;
+                        const fields = line.split(/[,，]/).map(field => field.trim());
+                        if (fields.length === 2 && /^\d{2}$/.test(fields[0]) &&
+                            /^[A-Za-z]+\d[A-Za-z0-9]*$/.test(fields[1])) continue;
+                        if (fields.some(field => !/[A-Za-z\u4e00-\u9fff]/.test(field))) {
+                            return '第 ' + (index + 1) + ' 行格式错误，请检查班号和课程号。';
+                        }
+                    }
+                    return '';
+                },
                 isValidCourseList() {
-                    return this.courseList.split(',').every(course => /^[\w\s\u4e00-\u9fa5]+$/.test(course.trim()));
+                    return Boolean(this.courseList.trim()) && !this.courseListError;
+                },
+                canSelect() {
+                    return this.serverReady && !this.serverOnload && this.isValidCourseList && !!this.courseType;
                 }
             },
             methods: {
-                login(loginOnly = false) {
+                login(mode) {
                     if (this.isRunning || this.serverOnload) return;
                     if (!this.serverReady) {
                         alert('请先点击"启动服务"按钮启动服务');
@@ -584,17 +606,11 @@
                         alert('请填写统一身份认证账号和密码');
                         return;
                     }
-                    if (loginOnly) {
+                    if (mode === 'login') {
                         send('login-request', { username, password, loginOnly: true });
                     } else {
                         if (!this.courseType || !this.isValidCourseList) {
                             alert('请选择课程类型并填写有效的选课列表');
-                            return;
-                        }
-                        const apiUsername = document.getElementById('api-username').value.trim();
-                        const apiPassword = document.getElementById('api-password').value;
-                        if (!apiUsername || !apiPassword) {
-                            alert('开始选课前请填写图鉴账号和密码');
                             return;
                         }
                         const preferences = {
@@ -602,10 +618,22 @@
                             courseType: this.courseType,
                             seniorCheck: this.seniorCheck
                         };
-                        invoke('saveConfig', preferences).catch(() => {
-                            this.messages.push({ command: '配置', error: '保存选课偏好失败' });
-                        });
-                        send('login-request', { username, password, apiUsername, apiPassword, ...preferences });
+                        if (mode === 'preview') {
+                            send('login-request', { username, password, previewOnly: true, ...preferences });
+                        } else if (mode === 'select') {
+                            const apiUsername = document.getElementById('api-username').value.trim();
+                            const apiPassword = document.getElementById('api-password').value;
+                            if (!apiUsername || !apiPassword) {
+                                alert('开始选课前请填写图鉴账号和密码');
+                                return;
+                            }
+                            invoke('saveConfig', preferences).catch(() => {
+                                this.messages.push({ command: '配置', error: '保存选课偏好失败' });
+                            });
+                            send('login-request', { username, password, apiUsername, apiPassword, ...preferences });
+                        } else {
+                            return;
+                        }
                     }
                     this.isRunning = true;
                 },
